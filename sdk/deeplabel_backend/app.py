@@ -2,6 +2,7 @@ import base64
 import hmac
 import io
 import os
+import sys
 from pathlib import Path
 
 from fastapi import FastAPI, Query, Request
@@ -12,10 +13,11 @@ from PIL import Image, UnidentifiedImageError
 from pydantic import ValidationError
 from starlette.exceptions import HTTPException
 
-from . import errors, fallback, gpu, results
+from . import errors, fallback, gpu
 from .augmentation import Augmented
 from .errors import BackendError
-from .model import Model, Prediction
+from .host import ProcessHost, make_host
+from .model import Model
 from .schemas import CONTRACT, LoadRequest, PredictRequest, PreviewRequest, TrainRequest, UnloadRequest
 from .train import STANDARD_METRICS, Slots, TrainManager
 from .transfer import SECRET_HEADER
@@ -69,32 +71,6 @@ def _png_data_url(image: Image.Image) -> str:
     return 'data:image/png;base64,' + base64.b64encode(out.getvalue()).decode()
 
 
-def _predict_chunks(model: Model, loaded, task: str, images: list, params: dict, contexts: list) -> Prediction:
-    """Calls predict() in batches of the model's size, halving it after running out of memory."""
-    size = model.batch_size(task, params) or max(1, len(images))
-    collected: list[dict] = []
-    extra: dict = {}
-    start = 0
-    while start < len(images):
-        end = start + size
-        try:
-            output = model.predict(loaded, task, images[start:end], params, contexts[start:end])
-        except Exception as error:
-            if errors.is_out_of_memory(error) and size > 1:
-                size //= 2
-                continue
-            if errors.is_out_of_memory(error):
-                raise errors.out_of_memory(str(error)) from error
-            raise
-        if isinstance(output, Prediction):
-            extra |= output.extra
-            output = output.results
-        results.validate(task, output, len(images[start:end]))
-        collected += output
-        start = end
-    return Prediction(collected, extra)
-
-
 def create_app(model: Model, secret: str | None = None, cache_dir: Path | None = None,
                train_dir: Path | None = None) -> FastAPI:
     secret = secret if secret is not None else os.environ.get('MODEL_BACKEND_SECRET', '')
@@ -106,7 +82,7 @@ def create_app(model: Model, secret: str | None = None, cache_dir: Path | None =
         max_bytes=int(float(os.environ.get('MODEL_CACHE_MAX_GB', '50')) * GB),
         max_loaded=int(os.environ.get('MODEL_MAX_LOADED', '2')),
         idle_unload_seconds=float(os.environ.get('MODEL_IDLE_UNLOAD_SECONDS', '0')),
-        device=os.environ.get('MODEL_DEVICE', 'auto'))
+        device=os.environ.get('MODEL_DEVICE', 'auto'), host=make_host(model))
     slots = Slots(model.concurrency)
     trainings = TrainManager(model, train_dir or cache_root / 'trainings', cache, secret, slots)
     app = FastAPI(title=f'{model.name} model backend', docs_url=None, redoc_url=None, openapi_url=None)
@@ -202,14 +178,8 @@ def create_app(model: Model, secret: str | None = None, cache_dir: Path | None =
         sha = body.weights.sha256 if body.weights else None
         slots.acquire()
         try:
-            def run() -> Prediction:
-                with cache.use(sha) as loaded:
-                    return _predict_chunks(model, loaded, task, images, body.params,
-                                           [body.items[i].context for i in readable])
-            try:
-                prediction = await run_in_threadpool(run)
-            except results.InvalidResult as error:
-                raise errors.internal(f'the model returned an invalid result: {error}') from error
+            prediction = await run_in_threadpool(cache.predict, sha, task, images, body.params,
+                                                 [body.items[i].context for i in readable])
         finally:
             slots.release()
         by_index = dict(zip(readable, prediction.results))
@@ -304,5 +274,10 @@ def create_app(model: Model, secret: str | None = None, cache_dir: Path | None =
 
 def serve(model: Model) -> None:
     import uvicorn
-    uvicorn.run(create_app(model), host=os.environ.get('HOST', '0.0.0.0'), port=int(os.environ.get('PORT', '9100')))
+    app = create_app(model)
+    if isinstance(app.state.cache.host, ProcessHost) and gpu.holds_context():
+        print('deeplabel: CUDA started in the server process while the model code was imported, and keeps '
+              'card memory for as long as the server runs; keep torch.cuda calls out of module level, '
+              'so that only the model process uses the card', file=sys.stderr, flush=True)
+    uvicorn.run(app, host=os.environ.get('HOST', '0.0.0.0'), port=int(os.environ.get('PORT', '9100')))
 

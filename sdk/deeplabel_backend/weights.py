@@ -6,9 +6,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import errors, gpu, transfer
+from . import errors, transfer
 from .errors import BackendError
-from .model import Loaded, Model
+from .host import InlineHost, ProcessHost
+from .model import Model
 from .schemas import WEIGHT_ROLES, LoadRequest
 
 BUILTIN = 'builtin'
@@ -25,7 +26,7 @@ class Version:
     bytes: int = 0
     total: int = 0
     error: BackendError | None = None
-    loaded: Loaded | None = None
+    facts: dict | None = None
     refs: int = 0
     last_used: float = field(default_factory=time.monotonic)
     unload_pending: bool = False
@@ -35,7 +36,7 @@ class Version:
         if self.state == 'downloading':
             return {'state': 'downloading', 'bytes': self.bytes, 'total': self.total}
         if self.state == 'loaded':
-            return {'state': 'loaded', 'facts': self.loaded.facts}
+            return {'state': 'loaded', 'facts': self.facts}
         if self.state == 'error':
             return {'state': 'error', **self.error.body()}
         return {'state': self.state}
@@ -46,8 +47,11 @@ class WeightCache:
     size budget, and at most max_loaded versions in memory, least recently used out first."""
 
     def __init__(self, model: Model, directory: Path, secret: str, max_bytes: int, max_loaded: int,
-                 idle_unload_seconds: float = 0, device: str = 'auto'):
+                 idle_unload_seconds: float = 0, device: str = 'auto',
+                 host: InlineHost | ProcessHost | None = None):
         self.model = model
+        self.host = host or InlineHost(model)
+        self.host.on_lost = self._lost
         self.directory = directory
         self.secret = secret
         self.max_bytes = max_bytes
@@ -100,7 +104,7 @@ class WeightCache:
     def _measured(self, sha256: str) -> None:
         """Keep the most card memory this version has been seen to take, loading or
         predicting, so the next load beside other backends knows it before it starts."""
-        peak = gpu.peak()
+        peak = self.host.peak()
         with self.lock:
             if peak is None or peak <= self.sizes.get(sha256, 0):
                 return
@@ -148,10 +152,9 @@ class WeightCache:
             with self.lock:
                 version.state = 'loading'
             self._make_room(keep=version.sha256)
-            gpu.start_measuring()
-            loaded = self.model.load(paths, self.device)
+            facts = self.host.load(version.sha256, paths, self.device)
             with self.lock:
-                version.loaded = loaded
+                version.facts = facts
                 version.state = 'loaded'
                 version.last_used = time.monotonic()
             self._measured(version.sha256)
@@ -188,9 +191,14 @@ class WeightCache:
             with transfer.client(self.secret) as http:
                 return transfer.download(http, ref.url, dest, ref.sha256, ref.size, on_bytes)
 
+    def predict(self, sha256: str | None, task: str, images: list, params: dict, contexts: list):
+        with self.use(sha256) as key:
+            return self.host.predict(key, task, images, params, contexts)
+
     @contextmanager
     def use(self, sha256: str | None):
-        """Holds a loaded version for one request, so it cannot be unloaded under it."""
+        """Holds a loaded version for one request, so it cannot be unloaded under it; yields
+        the key the host knows it by."""
         version = self._builtin() if sha256 is None else None
         with self.lock:
             if version is None:
@@ -200,7 +208,7 @@ class WeightCache:
             version.refs += 1
             version.last_used = time.monotonic()
         try:
-            yield version.loaded
+            yield version.sha256
         finally:
             self._measured(version.sha256)
             with self.lock:
@@ -216,11 +224,10 @@ class WeightCache:
                 version = self.versions.get(BUILTIN)
                 if version is not None and version.state == 'loaded':
                     return version
-            gpu.start_measuring()
-            loaded = self.model.load({}, self.device)
+            facts = self.host.load(BUILTIN, {}, self.device)
             with self.lock:
                 version = self.versions.setdefault(BUILTIN, Version(BUILTIN))
-                version.loaded = loaded
+                version.facts = facts
                 version.state = 'loaded'
                 version.settled.set()
             self._measured(BUILTIN)
@@ -238,11 +245,21 @@ class WeightCache:
             return [v.sha256 for v in chosen]
 
     def _unload(self, version: Version) -> None:
-        loaded, version.loaded = version.loaded, None
+        self._forget(version)
+        self.host.unload(version.sha256)
+
+    def _lost(self, keys: set[str]) -> None:
+        """The model's process ended under these versions; they load again when asked."""
+        with self.lock:
+            for key in keys:
+                version = self.versions.get(key)
+                if version is not None and version.state == 'loaded':
+                    self._forget(version)
+
+    def _forget(self, version: Version) -> None:
+        version.facts = None
         version.unload_pending = False
         version.state = 'cached' if self.file_path(version.sha256).is_file() else 'absent'
-        self.model.unload(loaded)
-        gpu.release()
 
     def _make_room(self, keep: str) -> None:
         with self.lock:

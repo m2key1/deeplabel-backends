@@ -7,7 +7,8 @@ implements all of it except your model.
 1. Rename `MyModel` in `model.py`, set `model_type`, `tasks` and `tasks_detail()`.
 2. Fill in `load()` (open the files DeepLabel sent, by role) and `predict()` (PIL images in,
    one result per image out, in the schema of section 4, coordinates as fractions of the
-   image).
+   image). Touch the card only there: the server imports `model.py` to answer `/v1/info`,
+   and CUDA started at import keeps card memory for as long as the server runs.
 3. If the model trains here, keep `train_info()` and fill in `train_entrypoint.py`;
    otherwise return `None` from `train_info()` and delete the entrypoint.
 4. Add the model's dependencies to `requirements.txt` and build the image.
@@ -36,3 +37,4 @@ Settings the SDK reads:
 | `MODEL_MAX_LOADED` | `2` | weights versions held in memory at once |
 | `MODEL_IDLE_UNLOAD_SECONDS` | `0` | unload a version after it idled this long; 0 never does |
 | `MODEL_DEVICE` | `auto` | passed to `load()` as `device` |
+| `MODEL_PROCESS` | `child` | `child` runs the model in a process of its own that ends once nothing is loaded, so the card gets back the CUDA context it held; `inline` runs it in the server's process |

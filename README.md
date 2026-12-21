@@ -62,6 +62,7 @@ DeepLabel needs the backend's URL and secret (`MODEL_BACKEND_<NAME>_URL`,
 | `MODEL_MAX_LOADED` | `2` | weights versions held in memory at once |
 | `MODEL_IDLE_UNLOAD_SECONDS` | `0` | unload a version after it idled this long; 0 never does |
 | `MODEL_DEVICE` | `auto` | passed to `load()` as `device` |
+| `MODEL_PROCESS` | `child` | `child` runs the model in a process of its own that ends once nothing is loaded, so the card gets back the CUDA context it held; `inline` runs it in the server's process |
 
 ## License
 

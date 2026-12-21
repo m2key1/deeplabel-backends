@@ -65,6 +65,10 @@ def _cuda():
     return torch if torch is not None and torch.cuda.is_initialized() else None
 
 
+def holds_context() -> bool:
+    return _cuda() is not None
+
+
 def start_measuring() -> None:
     torch = _cuda()
     if torch is not None:
