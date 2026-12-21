@@ -168,20 +168,29 @@ def load_request(files_server: FixtureServer, info: dict, files: dict[str, bytes
 
 
 @pytest.fixture(scope='session')
-def loaded(backend, info, files, weights_files) -> dict | None:
-    """The weights block predict requests carry: a version loaded once for the session,
-    or None for a builtin backend tested without weights."""
+def version_request(info, files, weights_files) -> dict | None:
+    """The load request of the version under test, or None for a builtin backend tested
+    without weights."""
     if weights_files is None:
         if info['weights']['builtin']:
             return None
         pytest.skip('needs --weights-file: this backend has no builtin weights')
-    request = load_request(files, info, weights_files)
-    response = backend.post('/v1/weights/load', json=request)
+    return load_request(files, info, weights_files)
+
+
+@pytest.fixture
+def loaded(backend, version_request) -> dict | None:
+    """The weights block predict requests carry, loaded for each test that asks: a backend
+    unloads a version nothing has used for MODEL_IDLE_UNLOAD_SECONDS, as can happen while
+    the training tests run."""
+    if version_request is None:
+        return None
+    response = backend.post('/v1/weights/load', json=version_request)
     assert response.status_code in (200, 202), response.text
-    state = backend.wait_weights(request['sha256'])
+    state = backend.wait_weights(version_request['sha256'])
     assert state['state'] == 'loaded', state
-    return {'sha256': request['sha256'],
-            'files': {role: ref['sha256'] for role, ref in request['files'].items() if role != 'weights'}}
+    return {'sha256': version_request['sha256'],
+            'files': {role: ref['sha256'] for role, ref in version_request['files'].items() if role != 'weights'}}
 
 
 def max_items(info: dict, task: str) -> int | None:
